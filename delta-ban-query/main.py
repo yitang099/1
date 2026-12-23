@@ -1,364 +1,342 @@
-"""三角洲查号演示：主流程「输入 QQ」+ 可选扫码（shallow）。
-
-说明：你已注册的 shallow.ink 集成后端**没有**「任意 QQ 免登」接口；
-输入 QQ 时走酷酷 txyx（腾讯信用/近 90 天处罚聚合），并筛三角洲相关条目。
-"""
+"""三角洲查封禁 — 对接 df-vercel.shallow.ink / df-api.shallow.ink 官方集成后端。"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
-from pathlib import Path
 
-PERMANENT_SEC = 365 * 9 * 86400
-STATIC = Path(__file__).resolve().parent / "static"
-ZXKI_URL = "https://api.zxki.cn/api/txyx"
 QQ_RE = re.compile(r"^[1-9]\d{4,14}$")
-DELTA_HINTS = ("三角洲", "delta", "delta force", "dfhd", "琳琅")
+STATIC = Path(__file__).resolve().parent / "static"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+ACCOUNTS_FILE = DATA_DIR / "accounts.json"
 
-DEFAULT_BASE = "https://delta-test-api.shallow.ink"
+# 与 Koishi 插件默认一致：https://df-vercel.shallow.ink 用户中心申请的 Key
+DEFAULT_BASE = "https://df-api.shallow.ink"
+DOCS_URL = "https://df-vercel.shallow.ink/api-docs"
 
-DEMO_ZXKI_SAMPLE: dict[str, Any] = {
-    "code": 200,
-    "message": "请求成功",
-    "qq": "123456789",
-    "data": {
-        "ret": 0,
-        "err": 0,
-        "message": "success",
-        "data": {
-            "generated_time": "2025-11-07 13:28",
-            "credit_score": {"total_score": 100, "level": "良好"},
-            "punishment": {
-                "total_count": 1,
-                "active_count": 1,
-                "security_level": "yellow",
-                "active_punishments": [
-                    {
-                        "game_name": "三角洲行动",
-                        "title": "违规行为处罚",
-                        "reason": "演示数据：使用外挂",
-                        "start_time": "2025-10-01",
-                        "end_time": "2025-12-31",
-                    }
-                ],
-            },
-            "games": [{"name": "三角洲行动", "status": "restricted"}],
-        },
-    },
-}
-
-app = FastAPI(title="三角洲 QQ 查封禁", version="0.2.0")
+app = FastAPI(title="三角洲 shallow.ink 查封禁", version="0.3.0")
 
 _login_sessions: dict[str, dict[str, Any]] = {}
-_anon_cache: dict[str, Any] = {"token": "", "fingerprint": "", "expires_at": 0.0}
-
-
-def _is_delta_text(text: str) -> bool:
-    low = (text or "").lower()
-    return any(h in low or h in (text or "") for h in DELTA_HINTS)
 
 
 def _base_url() -> str:
     return (os.environ.get("DELTA_API_BASE_URL") or DEFAULT_BASE).rstrip("/")
 
 
-def _auth_mode() -> str:
-    mode = (os.environ.get("DELTA_AUTH_MODE") or "").strip().lower()
-    if mode in ("api_key", "bearer", "anonymous"):
-        return mode
-    return "api_key" if os.environ.get("DELTA_API_KEY", "").strip() else "anonymous"
+def _api_key() -> str:
+    return os.environ.get("DELTA_API_KEY", "").strip()
 
 
-async def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
-    h: dict[str, str] = {}
-    mode = _auth_mode()
-    key = os.environ.get("DELTA_API_KEY", "").strip()
-    if mode == "api_key":
-        if not key:
-            raise HTTPException(
-                status_code=503,
-                detail="扫码模式需 DELTA_API_KEY；仅输入 QQ 查询可不配置。",
-            )
-        h["X-API-Key"] = key
-    elif mode == "bearer":
-        if not key:
-            raise HTTPException(status_code=503, detail="未配置 DELTA_API_KEY。")
-        h["Authorization"] = f"Bearer {key}"
+def _require_key() -> str:
+    key = _api_key()
+    if not key:
+        raise HTTPException(
+            status_code=503,
+            detail=f"请设置环境变量 DELTA_API_KEY（在 {DOCS_URL} 登录后创建 sk- 密钥）",
+        )
+    return key
+
+
+def _load_accounts() -> dict[str, Any]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not ACCOUNTS_FILE.exists():
+        ACCOUNTS_FILE.write_text(json.dumps({"accounts": []}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+
+
+def _save_accounts(data: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ACCOUNTS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _find_account(qq: str) -> dict[str, Any] | None:
+    for row in _load_accounts().get("accounts") or []:
+        if isinstance(row, dict) and str(row.get("qq")) == qq:
+            return row
+    return None
+
+
+def _upsert_account(qq: str, framework_token: str, *, label: str = "") -> None:
+    data = _load_accounts()
+    accounts: list[dict[str, Any]] = list(data.get("accounts") or [])
+    now = datetime.now(timezone.utc).isoformat()
+    for row in accounts:
+        if str(row.get("qq")) == qq:
+            row["framework_token"] = framework_token
+            row["updated_at"] = now
+            if label:
+                row["label"] = label
+            break
     else:
-        h["X-Anonymous-Token"] = await _ensure_anonymous_token()
-    if extra:
-        h.update(extra)
-    return h
-
-
-async def _ensure_anonymous_token() -> str:
-    now = time.time()
-    if _anon_cache.get("token") and now < float(_anon_cache.get("expires_at") or 0) - 60:
-        return str(_anon_cache["token"])
-    fp = _anon_cache.get("fingerprint") or str(uuid.uuid4())
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        r = await client.post(f"{_base_url()}/api/v1/auth/anonymous-token", json={"fingerprint": fp})
-    body = r.json()
-    if body.get("code") != 0:
-        raise HTTPException(status_code=502, detail=body.get("message") or "匿名 Token 失败")
-    token = (body.get("data") or {}).get("token") or ""
-    if not token:
-        raise HTTPException(status_code=502, detail="匿名 Token 响应无 token")
-    _anon_cache.update({"token": token, "fingerprint": fp, "expires_at": now + 23 * 3600})
-    return token
-
-
-def _unwrap_zxki(body: dict[str, Any], qq: str) -> dict[str, Any]:
-    if body.get("status") == "error":
-        return {
-            "ok": False,
-            "mode": "qq",
-            "source": "zxki_txyx",
-            "qq": qq,
-            "message": body.get("message") or "上游错误",
-            "raw": body,
-        }
-    outer = body.get("data")
-    if not isinstance(outer, dict):
-        return {"ok": False, "mode": "qq", "source": "zxki_txyx", "qq": qq, "message": "响应格式异常", "raw": body}
-    inner = outer.get("data") if isinstance(outer.get("data"), dict) else outer
-    punish = inner.get("punishment") or {}
-    credit = inner.get("credit_score") or {}
-    games = inner.get("games") if isinstance(inner.get("games"), list) else []
-
-    all_rows: list[dict[str, str]] = []
-    for p in punish.get("active_punishments") or []:
-        if not isinstance(p, dict):
-            continue
-        all_rows.append(
+        accounts.append(
             {
-                "game": p.get("game_name") or "",
-                "title": p.get("title") or p.get("punish_type") or "处罚",
-                "reason": p.get("reason") or p.get("msg") or "",
-                "start": p.get("start_time") or p.get("cheat_date") or "",
-                "end": p.get("end_time") or p.get("unban_time") or "",
+                "qq": qq,
+                "framework_token": framework_token,
+                "label": label or qq,
+                "bound_at": now,
             }
         )
-
-    delta_rows = [r for r in all_rows if _is_delta_text(r.get("game", "") + r.get("title", "") + r.get("reason", ""))]
-    delta_games = [g for g in games if isinstance(g, dict) and _is_delta_text(str(g.get("name") or g.get("game_name") or ""))]
-
-    active_n = int(punish.get("active_count") or 0)
-    if delta_rows:
-        summary = f"三角洲相关进行中处罚 {len(delta_rows)} 条（总处罚活跃 {active_n} 条）"
-    elif active_n:
-        summary = f"有 {active_n} 条腾讯侧活跃处罚，但未标出三角洲（可看全部处罚或原始 JSON）"
-    else:
-        summary = "未查到进行中处罚（QQ 聚合源）"
-
-    return {
-        "ok": True,
-        "mode": "qq",
-        "source": "zxki_txyx",
-        "qq": body.get("qq") or qq,
-        "generated_time": inner.get("generated_time"),
-        "credit": {"total_score": credit.get("total_score"), "level": credit.get("level")},
-        "punishment": {
-            "total_count": punish.get("total_count", 0),
-            "active_count": punish.get("active_count", 0),
-            "security_level": punish.get("security_level"),
-            "active_punishments": all_rows,
-            "delta_punishments": delta_rows,
-        },
-        "delta_games": delta_games,
-        "summary": summary,
-        "notice": (
-            "输入 QQ 依赖酷酷 txyx，不是 shallow 三角洲专用接口；"
-            "与 jcxj 类站的私有上游不同。shallow 仅支持扫码查已授权账号。"
-        ),
-        "raw": body,
-    }
+    data["accounts"] = accounts
+    _save_accounts(data)
 
 
-def demo_qq_response(qq: str) -> dict[str, Any]:
-    sample = {**DEMO_ZXKI_SAMPLE, "qq": qq}
-    parsed = _unwrap_zxki(sample, qq)
-    parsed["demo"] = True
-    parsed["source"] = "demo"
-    parsed["summary"] = f"【演示】上游 txyx 常不可用时的样例。{parsed.get('summary')}"
-    return parsed
-
-
-async def probe_zxki() -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        r = await client.get(ZXKI_URL, params={"qq": "10001"}, headers={"User-Agent": "delta-ban-query/0.2"})
+async def _shallow_request(
+    method: str,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    key = _require_key()
+    url = f"{_base_url()}{path}"
+    headers = {"Authorization": f"Bearer {key}"}
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        if method == "GET":
+            r = await client.get(url, params=params, headers=headers)
+        else:
+            r = await client.post(url, json=json_body, headers=headers)
     try:
         body = r.json()
-    except Exception:
-        return {"upstream_ok": False, "http_status": r.status_code, "hint": "酷酷未返回 JSON（多为腾讯侧 301）"}
-    if body.get("status") == "error":
-        return {"upstream_ok": False, "hint": body.get("message"), "raw": body}
-    return {"upstream_ok": body.get("code") == 200, "http_status": r.status_code}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"上游非 JSON HTTP {r.status_code}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=502, detail="上游响应格式异常")
+    return body
 
 
-async def fetch_qq_query(qq: str, *, demo: bool) -> dict[str, Any]:
-    if demo:
-        return demo_qq_response(qq)
-    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
-        r = await client.get(ZXKI_URL, params={"qq": qq}, headers={"User-Agent": "delta-ban-query/0.2"})
+def _ok_code(body: dict[str, Any]) -> bool:
+    if body.get("success") is True:
+        return True
+    return body.get("code") == 0
+
+
+def _err_msg(body: dict[str, Any]) -> str:
+    return str(body.get("msg") or body.get("message") or "上游错误")
+
+
+def _fmt_ts(ts: int | float | None) -> str:
+    if not ts:
+        return "—"
     try:
-        body = r.json()
+        return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M")
     except Exception:
-        return {"ok": False, "mode": "qq", "source": "zxki_txyx", "qq": qq, "message": f"上游非 JSON HTTP {r.status_code}"}
-    if isinstance(body, dict) and body.get("status") == "error":
-        return _unwrap_zxki(body, qq)
-    return _unwrap_zxki(body if isinstance(body, dict) else {"data": body}, qq)
+        return str(ts)
+
+
+def _fmt_duration(sec: int | None) -> str:
+    if not sec:
+        return "—"
+    sec = int(sec)
+    if sec > 365 * 9 * 86400:
+        return "永久"
+    d, rem = divmod(sec, 86400)
+    h = rem // 3600
+    return f"{d}天{h}小时" if d else f"{h}小时"
+
+
+def _parse_ban_list(body: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = body.get("data")
+    if not isinstance(raw, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "game": item.get("game_name") or "—",
+                "zone": item.get("zone") or "—",
+                "type": item.get("type") or "—",
+                "reason": item.get("reason") or item.get("strategy_desc") or "—",
+                "start": _fmt_ts(item.get("start_stmp") or item.get("cheat_date")),
+                "duration": _fmt_duration(item.get("duration")),
+            }
+        )
+    return rows
 
 
 @app.get("/api/health")
 async def health():
-    zxki = await probe_zxki()
+    key_ok = bool(_api_key())
+    probe: dict[str, Any] = {"skipped": not key_ok}
+    if key_ok:
+        try:
+            body = await _shallow_request("GET", "/login/qqsafe/qr")
+            probe = {"ok": _ok_code(body), "message": _err_msg(body) if not _ok_code(body) else "ok"}
+        except HTTPException as e:
+            probe = {"ok": False, "message": str(e.detail)}
+    accounts = _load_accounts().get("accounts") or []
     return {
         "ok": True,
-        "qq_mode": {"provider": ZXKI_URL, "upstream_ok": zxki.get("upstream_ok"), "probe": zxki},
-        "scan_mode": {
-            "base_url": _base_url(),
-            "api_key_configured": bool(os.environ.get("DELTA_API_KEY", "").strip()),
-            "note": "shallow 无任意 QQ 查询，仅扫码",
-        },
+        "docs": DOCS_URL,
+        "api_base": _base_url(),
+        "api_key_configured": key_ok,
+        "probe": probe,
+        "bound_qq_count": len(accounts),
+        "note": "shallow 只能查已扫码绑定的 QQ；先绑定再输入 Q 查询。",
     }
 
 
-@app.get("/api/query")
-async def query(
-    qq: str = Query(..., min_length=5, max_length=15),
-    demo: bool = Query(default=False),
-):
-    qq = qq.strip()
-    if not QQ_RE.match(qq):
-        raise HTTPException(status_code=400, detail="QQ 号格式无效")
-    if demo or os.environ.get("DELTA_FORCE_DEMO", "").lower() in ("1", "true"):
-        return demo_qq_response(qq)
-    result = await fetch_qq_query(qq, demo=False)
-    if not result.get("ok") and os.environ.get("DELTA_AUTO_DEMO", "").lower() in ("1", "true"):
-        fb = demo_qq_response(qq)
-        fb["upstream_error"] = result.get("message")
-        return fb
-    return result
-
-
-@app.post("/api/chaxun")
-async def chaxun(qq: str = Query(...), game: str = Query(default="三角洲")):
-    """与常见查号站表单类似：qq + game（game 用于展示，数据源仍为 QQ 聚合）。"""
-    _ = game
-    return await query(qq=qq, demo=False)
-
-
-# --- shallow 扫码（查本人已授权号，非任意 QQ）---
-
-
-async def _delta_get(path: str, extra_headers: dict[str, str] | None = None) -> dict[str, Any]:
-    headers = await _auth_headers(extra_headers)
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        r = await client.get(f"{_base_url()}{path}", headers=headers)
-    return r.json()
-
-
-def _fmt_duration(sec: int) -> str:
-    sec = int(sec)
-    d, rem = divmod(sec, 86400)
-    h, rem = divmod(rem, 3600)
-    m = rem // 60
-    if d:
-        return f"{d}天{h}小时{m}分"
-    if h:
-        return f"{h}小时{m}分"
-    return f"{m}分钟"
-
-
-def _analyze_record(rec: dict[str, Any], now_ts: float) -> dict[str, Any] | None:
-    start = rec.get("start_stmp") or rec.get("start_time") or rec.get("startTime") or 0
-    duration = rec.get("duration") or 0
-    try:
-        start_i, duration_i = int(start), int(duration)
-    except Exception:
-        start_i, duration_i = 0, 0
-    reason = rec.get("reason") or rec.get("title") or rec.get("type") or "未知"
-    game = rec.get("game_name") or rec.get("game") or ""
-    if duration_i >= PERMANENT_SEC:
-        return {"kind": "permanent", "reason": reason, "game": game, "remaining_text": "永久", "end_str": "—"}
-    if start_i <= 0 or duration_i <= 0:
-        return {"kind": "unknown", "reason": reason, "game": game, "remaining_text": "—", "end_str": "—"}
-    end = start_i + duration_i
-    remaining = end - int(now_ts)
-    if remaining <= 0:
-        return None
-    return {
-        "kind": "temp",
-        "reason": reason,
-        "game": game,
-        "remaining_text": _fmt_duration(remaining),
-        "end_str": datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M"),
-    }
+@app.get("/api/accounts")
+async def list_accounts():
+    rows = []
+    for a in _load_accounts().get("accounts") or []:
+        if not isinstance(a, dict):
+            continue
+        tok = str(a.get("framework_token") or "")
+        rows.append(
+            {
+                "qq": a.get("qq"),
+                "label": a.get("label"),
+                "token_preview": f"{tok[:4]}…{tok[-4:]}" if len(tok) > 10 else "",
+                "bound_at": a.get("bound_at"),
+            }
+        )
+    return {"accounts": rows}
 
 
 @app.post("/api/login/qqsafe/qr")
-async def login_qr():
-    body = await _delta_get("/api/v1/login/qqsafe/qr")
-    if body.get("code") != 0:
-        raise HTTPException(status_code=502, detail=body.get("message") or "获取二维码失败")
-    data = body.get("data") or {}
-    framework = data.get("frameworkToken") or data.get("framework_token")
-    if not framework:
-        raise HTTPException(status_code=502, detail="无 frameworkToken")
+async def login_qr(label: str = Query(default="")):
+    body = await _shallow_request("GET", "/login/qqsafe/qr")
+    if not _ok_code(body):
+        raise HTTPException(status_code=502, detail=_err_msg(body))
+    framework = body.get("token") or body.get("frameworkToken")
+    if not framework and isinstance(body.get("data"), dict):
+        framework = body["data"].get("frameworkToken") or body["data"].get("token")
+    qr_image = body.get("qr_image") or (body.get("data") or {}).get("qr_image")
+    if not framework or not qr_image:
+        raise HTTPException(status_code=502, detail="上游未返回 frameworkToken 或二维码")
+    if qr_image and not str(qr_image).startswith("data:"):
+        qr_image = f"data:image/png;base64,{qr_image}"
     login_id = str(uuid.uuid4())
-    _login_sessions[login_id] = {"framework_token": framework, "logged_in": False, "qq": "", "updated_at": time.time()}
-    return {"login_id": login_id, "qr_image": data.get("qr_image"), "expire": data.get("expire")}
+    _login_sessions[login_id] = {
+        "framework_token": framework,
+        "label": label.strip(),
+        "phase": "waiting",
+        "qq": "",
+    }
+    return {
+        "login_id": login_id,
+        "qr_image": qr_image,
+        "docs": DOCS_URL,
+    }
 
 
 @app.get("/api/login/qqsafe/status")
 async def login_status(login_id: str = Query(..., min_length=8)):
     sess = _login_sessions.get(login_id)
     if not sess:
-        raise HTTPException(status_code=404, detail="会话过期，请重新取码")
-    body = await _delta_get("/api/v1/login/qqsafe/status", {"X-Framework-Token": sess["framework_token"]})
-    inner = (body.get("data") or {}) if body.get("code") == 0 else {}
-    ic = inner.get("code")
-    if ic == 0:
-        sess["logged_in"] = True
-        sess["qq"] = inner.get("qq") or sess.get("qq")
-        sess["framework_token"] = inner.get("framework_token") or inner.get("frameworkToken") or sess["framework_token"]
-    phase = {0: "done", 1: "waiting", 2: "scanned", 3: "scanned", -2: "expired"}.get(ic, "unknown")
-    return {"login_id": login_id, "phase": phase, "logged_in": sess.get("logged_in"), "qq": sess.get("qq"), "message": inner.get("msg")}
-
-
-@app.get("/api/ban")
-async def ban_scan(login_id: str = Query(..., min_length=8)):
-    sess = _login_sessions.get(login_id)
-    if not sess or not sess.get("logged_in"):
-        raise HTTPException(status_code=400, detail="请先完成扫码")
-    body = await _delta_get("/api/v1/df/qqsafe/ban", {"X-Framework-Token": sess["framework_token"]})
-    if body.get("code") != 0:
-        return {"ok": False, "mode": "scan", "message": body.get("message"), "qq": sess.get("qq"), "raw": body}
-    raw = body.get("data")
-    records = []
-    if isinstance(raw, dict):
-        records = raw.get("list") or raw.get("data") or []
-    elif isinstance(raw, list):
-        records = raw
-    bans = [b for r in records if isinstance(r, dict) and (b := _analyze_record(r, time.time()))]
+        raise HTTPException(status_code=404, detail="会话过期，请重新获取二维码")
+    body = await _shallow_request(
+        "GET",
+        "/login/qqsafe/status",
+        params={"frameworkToken": sess["framework_token"]},
+    )
+    code = body.get("code")
+    phase = "waiting"
+    if code == 0:
+        phase = "done"
+        final = body.get("token") or body.get("frameworkToken") or sess["framework_token"]
+        sess["framework_token"] = final
+        qq = str(body.get("qq") or "")
+        if not qq and isinstance(body.get("data"), dict):
+            qq = str(body["data"].get("qq") or "")
+        if qq:
+            sess["qq"] = qq
+            _upsert_account(qq, final, label=sess.get("label") or qq)
+    elif code == 2:
+        phase = "scanned"
+    elif code == -2:
+        phase = "expired"
+    sess["phase"] = phase
     return {
-        "ok": True,
-        "mode": "scan",
-        "source": "shallow_qqsafe",
+        "login_id": login_id,
+        "phase": phase,
+        "code": code,
         "qq": sess.get("qq"),
-        "summary": "封禁中" if bans else "未解析到进行中封禁",
-        "bans": bans,
+        "message": _err_msg(body),
         "raw": body,
     }
+
+
+@app.get("/api/query")
+async def query_by_qq(
+    qq: str = Query(..., min_length=5, max_length=15),
+    demo: bool = Query(default=False),
+):
+    qq = qq.strip()
+    if not QQ_RE.match(qq):
+        raise HTTPException(status_code=400, detail="QQ 号格式无效")
+
+    if demo:
+        return {
+            "ok": True,
+            "qq": qq,
+            "source": "demo",
+            "summary": "【演示】已绑定 QQ 查询 shallow /login/qqsafe/ban 的展示样例",
+            "rows": [
+                {
+                    "game": "三角洲行动",
+                    "zone": "国服",
+                    "type": "封号",
+                    "reason": "演示：违规行为",
+                    "start": "2025-10-01 12:00",
+                    "duration": "30天0小时",
+                }
+            ],
+            "docs": DOCS_URL,
+        }
+
+    acc = _find_account(qq)
+    if not acc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"QQ {qq} 尚未绑定。请先扫码绑定（shallow 无法查询未授权的 QQ）。",
+        )
+
+    token = acc.get("framework_token")
+    if not token:
+        raise HTTPException(status_code=400, detail="绑定记录缺少 frameworkToken，请重新扫码")
+
+    body = await _shallow_request(
+        "GET",
+        "/login/qqsafe/ban",
+        params={"frameworkToken": token},
+    )
+    if not _ok_code(body):
+        return {
+            "ok": False,
+            "qq": qq,
+            "source": "shallow",
+            "message": _err_msg(body),
+            "raw": body,
+        }
+    rows = _parse_ban_list(body)
+    summary = f"共 {len(rows)} 条违规/封禁记录" if rows else "暂无违规记录"
+    return {
+        "ok": True,
+        "qq": qq,
+        "source": "shallow",
+        "api": f"{_base_url()}/login/qqsafe/ban",
+        "summary": summary,
+        "rows": rows,
+        "raw": body,
+    }
+
+
+@app.post("/api/chaxun")
+async def chaxun(qq: str = Query(...), game: str = Query(default="三角洲")):
+    _ = game
+    return await query_by_qq(qq=qq, demo=False)
 
 
 @app.get("/")
