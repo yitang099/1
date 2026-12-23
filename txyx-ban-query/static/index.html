@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>腾讯游戏封号查询 · zxki 测试</title>
+  <style>
+    :root { --bg: #0f1419; --card: #1a2332; --accent: #406eeb; --text: #e7ecf3; --muted: #8b9cb3; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; min-height: 100vh; }
+    .wrap { max-width: 720px; margin: 0 auto; padding: 2rem 1rem; }
+    h1 { font-size: 1.35rem; font-weight: 600; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.5rem; }
+    .card { background: var(--card); border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.35rem; }
+    input { width: 100%; padding: 0.65rem 0.75rem; border: 1px solid #2d3a4f; border-radius: 8px; background: #0f1419; color: var(--text); font-size: 1rem; }
+    button { margin-top: 1rem; width: 100%; padding: 0.75rem; border: none; border-radius: 8px; background: var(--accent); color: #fff; font-size: 1rem; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: wait; }
+    .err { color: #f87171; }
+    .ok { color: #4ade80; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; margin-top: 0.75rem; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #2d3a4f; }
+    th { color: var(--muted); font-weight: 500; }
+    pre { background: #0f1419; padding: 0.75rem; border-radius: 8px; overflow: auto; font-size: 0.75rem; max-height: 280px; }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>腾讯游戏封号查询（测试）</h1>
+    <p class="sub">后端代理 <a href="https://api.zxki.cn/doc/txyx.html" target="_blank" rel="noopener">酷酷 API · txyx</a>，仅供你自测；请勿对无授权 QQ 批量爬取。</p>
+    <div class="card" id="upstream-banner" style="border:1px solid #f59e0b;color:#fcd34d;font-size:0.88rem"></div>
+    <div class="card">
+      <label for="qq">QQ 号</label>
+      <input id="qq" type="text" inputmode="numeric" placeholder="5–15 位数字" maxlength="15" />
+      <label style="display:flex;align-items:center;gap:0.5rem;margin-top:0.75rem;color:var(--muted);font-size:0.85rem">
+        <input type="checkbox" id="demo" /> 演示模式（上游挂了就勾这个，看页面能否正常展示文档样例）
+      </label>
+      <button id="btn" type="button">查询</button>
+    </div>
+    <div class="card" id="out" hidden>
+      <div id="summary"></div>
+      <div id="meta"></div>
+      <div id="table-wrap"></div>
+      <details style="margin-top:1rem">
+        <summary style="cursor:pointer;color:var(--muted)">原始 JSON</summary>
+        <pre id="raw"></pre>
+      </details>
+    </div>
+  </div>
+  <script>
+    const qq = document.getElementById('qq');
+    const btn = document.getElementById('btn');
+    const out = document.getElementById('out');
+    const summary = document.getElementById('summary');
+    const meta = document.getElementById('meta');
+    const tableWrap = document.getElementById('table-wrap');
+    const raw = document.getElementById('raw');
+
+    fetch('/api/upstream-check').then(r => r.json()).then(p => {
+      const el = document.getElementById('upstream-banner');
+      if (p.upstream_ok) {
+        el.textContent = '酷酷上游探测：正常，可直接查询。';
+        el.style.borderColor = '#22c55e';
+      } else {
+        el.innerHTML = '酷酷上游当前 <b>不可用</b>（' + esc(p.hint || '无 JSON') + '）。'
+          + ' 这是酷酷→腾讯侧的问题，不是你本地配置。可勾选「演示模式」，或邮件反馈 ' + esc(p.contact || '') + '。';
+      }
+    }).catch(() => {});
+
+    btn.addEventListener('click', async () => {
+      const q = qq.value.trim();
+      if (!/^[1-9]\d{4,14}$/.test(q)) {
+        alert('请输入有效 QQ 号');
+        return;
+      }
+      btn.disabled = true;
+      out.hidden = false;
+      summary.innerHTML = '<span class="muted">查询中…</span>';
+      meta.textContent = '';
+      tableWrap.innerHTML = '';
+      raw.textContent = '';
+      try {
+        const demo = document.getElementById('demo').checked;
+        const r = await fetch('/api/query?qq=' + encodeURIComponent(q) + (demo ? '&demo=true' : ''));
+        const data = await r.json();
+        raw.textContent = JSON.stringify(data, null, 2);
+        if (!r.ok) {
+          summary.innerHTML = '<span class="err">' + (data.detail?.message || data.detail || r.status) + '</span>';
+          return;
+        }
+        if (!data.ok) {
+          summary.innerHTML = '<span class="err">' + (data.message || '上游失败') + '</span>';
+          return;
+        }
+        summary.innerHTML = '<span class="ok">' + data.summary + '</span>';
+        meta.innerHTML = 'QQ：<b>' + data.qq + '</b> · 信用：' + (data.credit?.total_score ?? '—') +
+          '（' + (data.credit?.level || '—') + '）· 生成时间：' + (data.generated_time || '—');
+        const rows = data.punishment?.active_punishments || [];
+        if (rows.length) {
+          let html = '<table><thead><tr><th>游戏</th><th>标题</th><th>原因</th><th>开始</th><th>结束</th></tr></thead><tbody>';
+          for (const row of rows) {
+            html += '<tr><td>' + esc(row.game) + '</td><td>' + esc(row.title) + '</td><td>' + esc(row.reason) +
+              '</td><td>' + esc(row.start) + '</td><td>' + esc(row.end) + '</td></tr>';
+          }
+          html += '</tbody></table>';
+          tableWrap.innerHTML = html;
+        } else {
+          tableWrap.innerHTML = '<p style="color:var(--muted);margin:0.5rem 0 0">无进行中处罚明细（可展开查看原始数据中的 punishment / games）。</p>';
+        }
+      } catch (e) {
+        summary.innerHTML = '<span class="err">请求失败：' + esc(String(e)) + '</span>';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    function esc(s) {
+      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+  </script>
+</body>
+</html>
