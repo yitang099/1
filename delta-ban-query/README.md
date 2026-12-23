@@ -1,34 +1,32 @@
-# 三角洲行动 · 封禁查询（演示站）
+# 三角洲行动 · 输入 QQ 查询（演示站）
 
-本地 BFF + 网页：QQ 安全中心扫码 → 查询违规/封禁记录（[shallow.ink](https://df-vercel.shallow.ink/api-docs) 集成后端）。
+## 你要的「只填 QQ」
 
-## 环境变量
+主流程：**输入 QQ → 查询**（与常见查号站一致）。
 
-| 变量 | 说明 |
-|------|------|
-| `DELTA_API_KEY` | 控制台申请的 `sk-...`（推荐） |
-| `DELTA_API_BASE_URL` | 默认 `https://delta-test-api.shallow.ink` |
-| `DELTA_AUTH_MODE` | `api_key`（默认，有 Key 时）/ `bearer` / `anonymous` |
-| `PORT` | 默认 `8810` |
+- 数据源：酷酷 `https://api.zxki.cn/api/txyx?qq=`（腾讯信用 + 近 90 天处罚聚合）
+- 页面会筛 **三角洲** 相关处罚行，并展示全部活跃处罚
+- **不是**你在 shallow 注册的三角洲专用 API；shallow **没有**「任意 QQ 免登」接口
 
-未设置 `DELTA_API_KEY` 时使用**匿名 Token**（适合先试流程，稳定性不如正式 Key）。
+上游 txyx 常出现 301/非 JSON 时，勾选页面「演示模式」或设 `DELTA_FORCE_DEMO=1`。
+
+## shallow（你已注册）
+
+仅用于页面底部「高级 · 扫码查本人号」：`DELTA_API_KEY` + QQ 安全中心扫码。
 
 ## 运行
 
 ```bash
 cd delta-ban-query
 pip3 install -r requirements.txt
-export DELTA_API_KEY='sk-你的密钥'   # 可选但推荐
-python3 main.py
+python3 main.py   # http://127.0.0.1:8810
 ```
 
-浏览器打开 http://127.0.0.1:8810 ，点击「获取登录二维码」，用 **QQ 安全中心** 扫码，完成后自动展示封禁列表。
+可选：`DELTA_API_KEY`、`PORT`、`DELTA_FORCE_DEMO`、`DELTA_AUTO_DEMO`。
 
 ## API
 
-- `GET /api/health` — 配置与认证状态
-- `POST /api/login/qqsafe/qr` — 获取二维码
-- `GET /api/login/qqsafe/status?login_id=` — 轮询扫码
-- `GET /api/ban?login_id=` — 查封禁（需扫码完成）
-
-仅供查询**已授权绑定的本人账号**。
+- `GET /api/query?qq=` — **主接口**（输入 QQ）
+- `POST /api/chaxun?qq=&game=三角洲` — 表单兼容
+- `GET /api/health` — txyx 上游探测
+- 扫码：`POST /api/login/qqsafe/qr` 等
