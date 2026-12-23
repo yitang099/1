@@ -29,9 +29,13 @@
   <div class="wrap">
     <h1>腾讯游戏封号查询（测试）</h1>
     <p class="sub">后端代理 <a href="https://api.zxki.cn/doc/txyx.html" target="_blank" rel="noopener">酷酷 API · txyx</a>，仅供你自测；请勿对无授权 QQ 批量爬取。</p>
+    <div class="card" id="upstream-banner" style="border:1px solid #f59e0b;color:#fcd34d;font-size:0.88rem"></div>
     <div class="card">
       <label for="qq">QQ 号</label>
       <input id="qq" type="text" inputmode="numeric" placeholder="5–15 位数字" maxlength="15" />
+      <label style="display:flex;align-items:center;gap:0.5rem;margin-top:0.75rem;color:var(--muted);font-size:0.85rem">
+        <input type="checkbox" id="demo" /> 演示模式（上游挂了就勾这个，看页面能否正常展示文档样例）
+      </label>
       <button id="btn" type="button">查询</button>
     </div>
     <div class="card" id="out" hidden>
@@ -53,6 +57,17 @@
     const tableWrap = document.getElementById('table-wrap');
     const raw = document.getElementById('raw');
 
+    fetch('/api/upstream-check').then(r => r.json()).then(p => {
+      const el = document.getElementById('upstream-banner');
+      if (p.upstream_ok) {
+        el.textContent = '酷酷上游探测：正常，可直接查询。';
+        el.style.borderColor = '#22c55e';
+      } else {
+        el.innerHTML = '酷酷上游当前 <b>不可用</b>（' + esc(p.hint || '无 JSON') + '）。'
+          + ' 这是酷酷→腾讯侧的问题，不是你本地配置。可勾选「演示模式」，或邮件反馈 ' + esc(p.contact || '') + '。';
+      }
+    }).catch(() => {});
+
     btn.addEventListener('click', async () => {
       const q = qq.value.trim();
       if (!/^[1-9]\d{4,14}$/.test(q)) {
@@ -66,7 +81,8 @@
       tableWrap.innerHTML = '';
       raw.textContent = '';
       try {
-        const r = await fetch('/api/query?qq=' + encodeURIComponent(q));
+        const demo = document.getElementById('demo').checked;
+        const r = await fetch('/api/query?qq=' + encodeURIComponent(q) + (demo ? '&demo=true' : ''));
         const data = await r.json();
         raw.textContent = JSON.stringify(data, null, 2);
         if (!r.ok) {
