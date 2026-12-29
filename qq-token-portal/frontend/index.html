@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Cache-Control" content="no-store" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'" />
+  <title>令牌动态码查询（参考实现）</title>
+  <style>
+    :root { font-family: "Microsoft YaHei", system-ui, sans-serif; color: #1f2937; background: #f4f7fb; }
+    * { box-sizing: border-box; }
+    body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 24px; }
+    .card { width: min(100%, 490px); padding: 28px; border-radius: 16px; background: #fff; box-shadow: 0 12px 40px rgb(31 45 61/10%); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .sub { color: #64748b; font-size: 14px; margin-bottom: 20px; }
+    label { display: block; margin-bottom: 6px; font-size: 14px; }
+    input { width: 100%; height: 40px; padding: 0 12px; border: 1px solid #dcdfe6; border-radius: 6px; }
+    button { font: inherit; cursor: pointer; border-radius: 6px; }
+  button.primary { width: 100%; height: 40px; margin-top: 8px; border: 0; color: #fff; background: #409eff; }
+  button.primary:disabled { opacity: 0.65; }
+  .msg { min-height: 18px; margin-top: 10px; font-size: 13px; color: #f56c6c; text-align: center; }
+  .msg.ok { color: #239b56; }
+  .result { display: none; margin-top: 16px; padding: 16px; border-radius: 12px; background: #f8fbff; text-align: center; }
+  .result.show { display: block; }
+  .code { font: 700 40px/1 ui-monospace, monospace; color: #409eff; letter-spacing: 8px; }
+  .modal { position: fixed; inset: 0; display: none; place-items: center; background: rgb(0 0 0/45%); padding: 16px; }
+  .modal.open { display: grid; }
+  .modal-card { width: min(100%, 400px); background: #fff; border-radius: 12px; padding: 16px; }
+  .stage { position: relative; min-height: 140px; background: #eef2f7; border-radius: 8px; overflow: hidden; }
+  .stage img.background { width: 100%; display: block; }
+  .stage img.piece { position: absolute; left: 0; top: 0; filter: drop-shadow(0 2px 3px rgb(0 0 0/30%)); }
+  .track { position: relative; height: 42px; margin-top: 12px; background: #f1f5f9; border: 1px solid #dcdfe6; border-radius: 6px; touch-action: none; }
+  .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #dbeafe; }
+  .handle { position: absolute; left: 0; top: 0; width: 42px; height: 40px; display: grid; place-items: center; background: #fff; border-right: 1px solid #dcdfe6; color: #409eff; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>令牌动态码查询</h1>
+    <p class="sub">参考架构：静态页 + <code>/api/v1/qq-token/public</code>（演示数据）</p>
+    <form id="form">
+      <label for="account">账号（5–10 位数字）</label>
+      <input id="account" inputmode="numeric" pattern="[0-9]{5,10}" maxlength="10" placeholder="演示用任意数字账号" required />
+      <button class="primary" id="submit" type="submit">查询动态码</button>
+      <div id="message" class="msg"></div>
+    </form>
+    <section id="result" class="result"><div class="code" id="code">------</div><div class="remaining" id="remaining"></div></section>
+  </main>
+
+  <div id="modal" class="modal" aria-hidden="true">
+    <section class="modal-card">
+      <h2 style="margin:0 0 8px;font-size:18px">完成安全验证</h2>
+      <p id="status" style="font-size:13px;color:#64748b">加载中…</p>
+      <div id="stage" class="stage"></div>
+      <div id="track" class="track"><div id="fill" class="fill"></div><div id="handle" class="handle">→</div></div>
+      <button type="button" id="reload" style="margin-top:10px;padding:6px 12px">换一张</button>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const API = "/api/v1/qq-token/public";
+    const $ = (id) => document.getElementById(id);
+    const form = $("form"), account = $("account"), submit = $("submit"), message = $("message");
+    const result = $("result"), codeEl = $("code"), remaining = $("remaining");
+    const modal = $("modal"), status = $("status"), stage = $("stage"), track = $("track"), handle = $("handle"), fill = $("fill");
+
+    let challenge = null, piece = null, offset = 0, ox = 0, oo = 0, drag = false, started = 0, busy = false;
+    let batch = [], serverEpoch = 0, perfEpoch = 0, raf = 0;
+
+    const say = (t, ok) => { message.textContent = t || ""; message.classList.toggle("ok", !!ok); };
+
+    async function request(path, options) {
+      const res = await fetch(API + path, { cache: "no-store", credentials: "omit", ...options });
+      let payload = {};
+      try { payload = await res.json(); } catch {}
+      if (!res.ok || payload.success === false || payload.code !== 0) {
+        const err = new Error(payload.msg || "请求失败");
+        err.retryAfter = payload.data?.retry_after_seconds || 0;
+        throw err;
+      }
+      return payload.data;
+    }
+
+    const max = () => Math.max(0, track.clientWidth - handle.offsetWidth);
+    const puzzleMax = () => (piece ? Math.max(0, stage.clientWidth - piece.offsetWidth) : 0);
+    function move(v) {
+      offset = Math.min(max(), Math.max(0, v));
+      const r = max() ? offset / max() : 0;
+      handle.style.transform = `translateX(${offset}px)`;
+      fill.style.width = offset + handle.offsetWidth / 2 + "px";
+      if (piece) piece.style.transform = `translateX(${r * puzzleMax()}px)`;
+    }
+
+    async function loadCaptcha() {
+      if (busy) return;
+      status.textContent = "正在加载验证图片…";
+      stage.textContent = "";
+      move(0);
+      challenge = null;
+      const data = await request("/slider-captcha", { method: "GET" });
+      challenge = data;
+      stage.replaceChildren();
+      const bg = document.createElement("img"), pt = document.createElement("img");
+      bg.className = "background"; pt.className = "piece"; piece = pt;
+      const scale = () => stage.clientWidth / Number(data.canvas_width || stage.clientWidth);
+      bg.onload = () => {
+        const s = scale();
+        pt.style.width = Math.max(1, data.piece_width * s) + "px";
+        pt.style.top = Math.max(0, data.piece_y * s) + "px";
+        move(0);
+      };
+      bg.src = data.background_image; pt.src = data.piece_image;
+      stage.append(bg, pt);
+      status.textContent = "拖动滑块对齐缺口";
+    }
+
+    function openModal() { modal.classList.add("open"); loadCaptcha().catch(e => { status.textContent = e.message; }); }
+    function closeModal() { modal.classList.remove("open"); busy = false; submit.disabled = false; }
+
+    async function verify() {
+      if (!challenge || busy) return;
+      busy = true; status.textContent = "验证中…";
+      const scale = stage.clientWidth / Number(challenge.canvas_width || stage.clientWidth);
+      const x = Math.round((max() ? offset / max() * puzzleMax() : 0) / Math.max(scale, 0.0001));
+      const duration = Math.min(30000, Math.max(350, Math.round(performance.now() - (started || performance.now()))));
+      try {
+        const v = await request("/slider-captcha/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ captcha_id: challenge.captcha_id, offset_x: x, duration_ms: duration }),
+        });
+        closeModal();
+        await query(v.verification_token);
+      } catch (e) {
+        status.textContent = (e.message || "失败") + "，请重试";
+        await loadCaptcha();
+      } finally { busy = false; }
+    }
+
+    function tick() {
+      if (!batch.length) return;
+      const now = serverEpoch + (performance.now() - perfEpoch);
+      const item = batch.find(x => now >= x.valid_from && now < x.expires_at);
+      if (!item) return;
+      codeEl.textContent = String(item.token_code).padStart(6, "0");
+      const left = item.expires_at - now;
+      remaining.textContent = Math.ceil(left / 1000) + " 秒后切换";
+    }
+
+    async function query(token) {
+      submit.disabled = true;
+      say("查询中…");
+      const data = await request("/code/account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account: account.value.trim(), verification_token: token }),
+      });
+      batch = data.codes;
+      serverEpoch = data.server_time;
+      perfEpoch = performance.now();
+      result.classList.add("show");
+      say("", true);
+      cancelAnimationFrame(raf);
+      const loop = () => { tick(); raf = requestAnimationFrame(loop); };
+      loop();
+      submit.disabled = false;
+    }
+
+    track.addEventListener("pointerdown", (e) => {
+      if (!challenge || busy) return;
+      drag = true; ox = e.clientX; oo = offset; started = performance.now();
+      track.setPointerCapture(e.pointerId);
+    });
+    track.addEventListener("pointermove", (e) => { if (drag) move(oo + e.clientX - ox); });
+    track.addEventListener("pointerup", () => { if (!drag) return; drag = false; verify(); });
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!/^[0-9]{5,10}$/.test(account.value.trim())) { say("请输入 5–10 位数字账号"); return; }
+      submit.disabled = true; openModal();
+    });
+    $("reload").addEventListener("click", () => loadCaptcha().catch(e => { status.textContent = e.message; }));
+  })();
+  </script>
+</body>
+</html>
